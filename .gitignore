@@ -11,3 +11,4 @@ __pycache__/
 *.pyc
 ham_env/
 .ipynb_checkpoints/
+outputs/figures/gradcam_vs_mask
