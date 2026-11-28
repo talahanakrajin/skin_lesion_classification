@@ -6,6 +6,7 @@ ham10000_raw/
 outputs/models/
 outputs/cams
 outputs/figures/gradcam
+outputs/figures/U-net
 __pycache__/
 *.pyc
 ham_env/
