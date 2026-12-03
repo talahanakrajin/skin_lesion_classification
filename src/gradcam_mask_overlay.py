@@ -6,10 +6,11 @@ the lesion boundary.
 Each output image has three panels:
   1. Photo + expert mask outline (white)
   2. Grad-CAM on the photo + expert outline (white) + the heatmap's hottest
-     area (black outline, same number of pixels as the lesion) + the peak (x)
-  3. Overlap: green = hottest area inside the lesion,
-              red   = hottest area outside the lesion,
-              blue  = lesion the heatmap missed
+     pixels (black outline, always the same number of pixels as the lesion,
+     so it is large for large lesions) + the peak (x)
+  3. Overlap: green = black-line area inside the lesion,
+              red   = black-line area outside the lesion,
+              blue  = lesion outside the black line
 
 How the layers are lined up
   - HAM10000 photos and expert masks are both 600x450, so they share one pixel grid.
@@ -131,7 +132,8 @@ def draw_panels(photo, mask, cam, s, alpha):
     outline(p2, mask, WHITE)
     cv2.drawMarker(p2, peak, BLACK, cv2.MARKER_TILTED_CROSS, 22, 5, cv2.LINE_AA)
     cv2.drawMarker(p2, peak, WHITE, cv2.MARKER_TILTED_CROSS, 22, 2, cv2.LINE_AA)
-    label(p2, "Grad-CAM (black = hottest area, x = peak)", (10, 25))
+    label(p2, "Grad-CAM, x = peak", (10, 25))
+    label(p2, "black = hottest pixels, same size as lesion", (10, 52))
 
     gray = cv2.cvtColor(cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
     paint = gray.copy()
@@ -141,9 +143,9 @@ def draw_panels(photo, mask, cam, s, alpha):
     p3 = cv2.addWeighted(gray, 0.35, paint, 0.65, 0)
     outline(p3, mask, WHITE, 1)
     label(p3, "overlap", (10, 25))
-    label(p3, "hot, inside lesion", (10, H - 60), GREEN)
-    label(p3, "hot, outside lesion", (10, H - 35), RED)
-    label(p3, "lesion not covered", (10, H - 10), BLUE)
+    label(p3, "black-line area, inside lesion", (10, H - 60), GREEN)
+    label(p3, "black-line area, outside lesion", (10, H - 35), RED)
+    label(p3, "lesion outside black line", (10, H - 10), BLUE)
     return np.hstack([p1, p2, p3])
 
 
