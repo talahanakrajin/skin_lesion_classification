@@ -12,3 +12,13 @@ __pycache__/
 ham_env/
 .ipynb_checkpoints/
 outputs/figures/gradcam_vs_mask
+
+# ISIC 2018 datasets
+data/ISIC*/
+
+tcav/cache
+tcav/regnet*
+
+# TCAV RegNet outputs
+outputs/tcav/cache/
+outputs/tcav/regnet_*
