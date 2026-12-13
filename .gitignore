@@ -22,3 +22,14 @@ tcav/regnet*
 # TCAV RegNet outputs
 outputs/tcav/cache/
 outputs/tcav/regnet_*
+outputs/figures/concept_maps
+outputs/figures/concept_maps_heldout
+outputs/figures/pixel_maps
+outputs/concept_maps
+outputs/figures/pixel_maps
+outputs/concept_maps_heldout
+outputs/agreement
+outputs/agreement_heldout
+outputs/pixel_maps
+
+_to_delete/

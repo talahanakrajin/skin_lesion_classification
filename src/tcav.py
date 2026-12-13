@@ -27,6 +27,11 @@ mask) of an image without that attribute. This keeps small attributes (globules,
 cysts) from being diluted by averaging over the whole image, and the CAV can later be applied
 at every position to give a 14x14 concept map.
 
+Held-out split (--holdout 0.5, default): half of the Task 2 images, split by image and
+stratified by their rarest attribute, are never used to train CAVs, so concept-map grounding
+can be measured on unseen images. Results go to folders ending in _<pooling>_heldout; the
+split is saved as task2_split_seed<seed>_holdout<h>.csv and is the same for every fold.
+
 Usage (from src/):
     python tcav.py --fold 0                                    # RegNet-Y 3.2GF (default)
     python tcav.py --arch regnet_y_3_2gf --fold 0
@@ -71,10 +76,11 @@ def get_args():
     p.add_argument("--task2_mask", default="../data/ISIC2018_Task2_Training_GroundTruth_v3")
     p.add_argument("--task1_mask", default="../data/ISIC2018_Task1_Training_GroundTruth",
                    help="lesion masks (<id>_segmentation.png); used by --pooling cell")
-    p.add_argument("--pooling", default="cell", choices=["cell", "global"],
-                   help="cell: CAV examples are single feature-map positions inside the attribute "
-                        "mask vs. lesion positions of attribute-absent images (default). "
-                        "global: whole-image average-pooled activations (first version)")
+    p.add_argument("--pooling", default="cell_matched", choices=["cell_matched", "cell", "global"],
+                   help="cell_matched (default): single feature-map cells inside the attribute mask vs. "
+                        "cells of attribute-absent images with the SAME lesion coverage (border cells "
+                        "vs. border cells, interior vs. interior). cell: negatives are interior lesion "
+                        "cells only (confounds streaks with 'lesion border'). global: whole-image pooling")
     p.add_argument("--cell_thr", type=float, default=0.5,
                    help="min fraction of a feature-map cell covered by a mask to count as inside it")
     p.add_argument("--out_dir", default="../outputs/tcav")
@@ -83,6 +89,10 @@ def get_args():
     p.add_argument("--max_target_per_class", type=int, default=300,
                    help="held-out HAM10000 images per class used for scoring (cap)")
     p.add_argument("--min_cav_acc", type=float, default=0.7, help="CAVs below this are dropped")
+    p.add_argument("--holdout", type=float, default=0.5,
+                   help="fraction of Task 2 images never used to train CAVs, kept for grounding "
+                        "(split by image, stratified by the rarest attribute present; 0 = use all)")
+    p.add_argument("--split_seed", type=int, default=0, help="seed of the Task 2 split (same for every fold)")
     p.add_argument("--C", type=float, default=0.1, help="inverse L2 strength of the linear probe")
     p.add_argument("--push_per_class", type=int, default=50, help="images per class for push check (0=skip)")
     p.add_argument("--push_fracs", default="0.05,0.1,0.2",
@@ -94,6 +104,7 @@ def get_args():
     a.layer = a.layer or DEFAULT_LAYER[a.arch]
     a.prefix = f"{a.arch}_ham10000"
     a.oof_csv = a.oof_csv or f"../outputs/results/{a.prefix}_oof_predictions.csv"
+    a.run_tag = a.pooling + ("_heldout" if a.holdout > 0 else "")
     return a
 
 
@@ -148,6 +159,32 @@ class Images(Dataset):
         if self.draft:                          # Task 2 JPEGs can be ~6000 px: decode smaller
             im.draft("RGB", (448, 448))
         return EVAL_TF(im.convert("RGB")), i
+
+
+RARITY = ["streaks", "negative_network", "globules", "milia_like_cyst", "pigment_network"]
+
+
+def split_path(out_dir, seed, holdout):
+    return os.path.join(out_dir, f"task2_split_seed{seed}_holdout{holdout:g}.csv")
+
+
+def task2_split(args, idx_df):
+    """Boolean array over idx_df rows: True = may be used to train CAVs, False = held out.
+    Stratified by the rarest attribute an image has, so rare concepts split evenly."""
+    path = split_path(args.out_dir, args.split_seed, args.holdout)
+    if os.path.exists(path):
+        s = pd.read_csv(path).set_index("image_id")
+        return (s.loc[idx_df["image_id"], "role"] == "cav").to_numpy()
+    rng = np.random.default_rng(args.split_seed)
+    key = np.full(len(idx_df), "none", dtype=object)
+    for c in reversed(RARITY):                       # rarest concept present wins
+        key[idx_df[c].values == 1] = c
+    role = np.full(len(idx_df), "cav", dtype=object)
+    for k in np.unique(key):
+        rows = rng.permutation(np.flatnonzero(key == k))
+        role[rows[:int(round(args.holdout * len(rows)))]] = "eval"
+    pd.DataFrame({"image_id": idx_df["image_id"], "stratum": key, "role": role}).to_csv(path, index=False)
+    return role == "cav"
 
 
 def concept_index(args):
@@ -247,10 +284,16 @@ def mask_coverage(args, idx_df, H, W):
     return attr, les
 
 
-def train_cell_cavs(maps, attr, les, idx_df, args, rng):
-    """CAVs from single feature-map positions. Each example comes from a different image,
-    so the probe's held-out split never shares an image with its training split."""
-    lesion_cells = [np.argwhere(les[n].astype(np.float32) >= args.cell_thr) for n in range(len(les))]
+def train_cell_cavs(maps, attr, les, idx_df, args, rng, matched=False, use=None):
+    """CAVs from single feature-map positions. Positives come from different images; with
+    matched=True each negative cell has the same lesion-coverage bin as a positive cell
+    (bins 0-0.25, 0.25-0.5, 0.5-0.75, 0.75-1), so the probe cannot separate the sets by
+    'lesion border vs. lesion interior' alone."""
+    use = np.ones(len(les), bool) if use is None else use
+    lesf = les.astype(np.float32)
+    lesion_cells = [np.argwhere(lesf[n] >= args.cell_thr) for n in range(len(les))]
+    edges = np.array([0.25, 0.5, 0.75])
+    bin_cells = [[np.argwhere(np.digitize(lesf[n], edges) == b) for b in range(4)] for n in range(len(les))]
 
     def cell(n, cells):
         h, w = cells[rng.integers(len(cells))]
@@ -259,7 +302,7 @@ def train_cell_cavs(maps, attr, les, idx_df, args, rng):
     cavs, rows = [], []
     for k, c in enumerate(CONCEPTS):
         pos_cells = {}
-        for n in np.flatnonzero(idx_df[c].values == 1):
+        for n in np.flatnonzero((idx_df[c].values == 1) & use):
             a = attr[n, k].astype(np.float32)
             cells = np.argwhere(a >= args.cell_thr)
             if len(cells) == 0 and a.max() >= 0.1:  # very small attribute: use its best-covered cell
@@ -267,16 +310,39 @@ def train_cell_cavs(maps, attr, les, idx_df, args, rng):
             if len(cells):
                 pos_cells[n] = cells
         pos_imgs = np.array(sorted(pos_cells))
-        neg_imgs = np.array([n for n in np.flatnonzero(idx_df[c].values == 0) if len(lesion_cells[n])])
+        absent = np.flatnonzero((idx_df[c].values == 0) & use)
+        neg_imgs = np.array([n for n in absent if len(lesion_cells[n])])
+        neg_by_bin = [np.array([n for n in absent if len(bin_cells[n][b])]) for b in range(4)]
         n_set = min(len(pos_imgs), args.max_concept_imgs)
         print(f"  {c:17s}: {len(pos_imgs)} images with usable attribute cells, {n_set} per CAV")
         for r in range(args.n_runs):
-            P = np.stack([cell(i, pos_cells[i]) for i in rng.choice(pos_imgs, n_set, replace=False)])
-            Q = np.stack([cell(i, lesion_cells[i]) for i in rng.choice(neg_imgs, n_set, replace=False)])
+            pimgs = rng.choice(pos_imgs, n_set, replace=False)
+            pc = [pos_cells[i][rng.integers(len(pos_cells[i]))] for i in pimgs]
+            P = np.stack([np.asarray(maps[i, h, w], dtype=np.float32) for i, (h, w) in zip(pimgs, pc)])
+            pcov = np.array([lesf[i, h, w] for i, (h, w) in zip(pimgs, pc)])
+            if matched:
+                pbin = np.digitize(pcov, edges)
+                Q, ncov = [], []
+                for b in range(4):
+                    m = int((pbin == b).sum())
+                    if m == 0:
+                        continue
+                    pool = neg_by_bin[b]
+                    for i in rng.choice(pool, m, replace=len(pool) < m):
+                        h, w = bin_cells[i][b][rng.integers(len(bin_cells[i][b]))]
+                        Q.append(np.asarray(maps[i, h, w], dtype=np.float32))
+                        ncov.append(lesf[i, h, w])
+                Q, ncov = np.stack(Q), np.array(ncov)
+            else:
+                nimgs = rng.choice(neg_imgs, n_set, replace=False)
+                nc = [lesion_cells[i][rng.integers(len(lesion_cells[i]))] for i in nimgs]
+                Q = np.stack([np.asarray(maps[i, h, w], dtype=np.float32) for i, (h, w) in zip(nimgs, nc)])
+                ncov = np.array([lesf[i, h, w] for i, (h, w) in zip(nimgs, nc)])
             v, acc = train_cav(P, Q, args.C, int(rng.integers(1e9)))
             cavs.append(v)
-            rows.append({"concept": c, "run": r, "n_per_set": n_set, "cav_acc": acc})
-    any_imgs = np.array([n for n in range(len(les)) if len(lesion_cells[n])])
+            rows.append({"concept": c, "run": r, "n_per_set": n_set, "cav_acc": acc,
+                         "pos_lesion_cov": float(pcov.mean()), "neg_lesion_cov": float(ncov.mean())})
+    any_imgs = np.array([n for n in np.flatnonzero(use) if len(lesion_cells[n])])
     n_set = args.max_concept_imgs
     for r in range(args.n_runs):                 # random lesion cells vs. random lesion cells
         perm = rng.permutation(any_imgs)
@@ -300,11 +366,12 @@ def train_cav(pos, neg, C, seed):
     return w / np.linalg.norm(w), acc
 
 
-def train_all_cavs(acts, idx_df, args, rng):
+def train_all_cavs(acts, idx_df, args, rng, use=None):
+    use = np.ones(len(acts), bool) if use is None else use
     cavs, rows = [], []
     for c in CONCEPTS:
-        pos = np.flatnonzero(idx_df[c].values == 1)
-        neg = np.flatnonzero(idx_df[c].values == 0)
+        pos = np.flatnonzero((idx_df[c].values == 1) & use)
+        neg = np.flatnonzero((idx_df[c].values == 0) & use)
         n = min(len(pos), args.max_concept_imgs)
         print(f"  {c:17s}: {len(pos)} positive images, {n} per CAV")
         for r in range(args.n_runs):
@@ -315,7 +382,7 @@ def train_all_cavs(acts, idx_df, args, rng):
             rows.append({"concept": c, "run": r, "n_per_set": n, "cav_acc": acc})
     n = args.max_concept_imgs
     for r in range(args.n_runs):                 # random vs. random: the null distribution
-        perm = rng.permutation(len(acts))
+        perm = rng.permutation(np.flatnonzero(use))
         v, acc = train_cav(acts[perm[:n]], acts[perm[n:2 * n]], args.C, int(rng.integers(1e9)))
         cavs.append(v)
         rows.append({"concept": "random", "run": r, "n_per_set": n, "cav_acc": acc})
@@ -397,7 +464,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rng = np.random.default_rng(args.seed + args.fold)
     torch.manual_seed(args.seed)
-    run_dir = os.path.join(args.out_dir, f"{args.prefix}_fold{args.fold}_{args.layer}_{args.pooling}")
+    run_dir = os.path.join(args.out_dir, f"{args.prefix}_fold{args.fold}_{args.layer}_{args.run_tag}")
     os.makedirs(run_dir, exist_ok=True)
 
     model, classes = load_model(args, device)
@@ -405,17 +472,22 @@ def main():
 
     idx_df = concept_index(args)
     print("Images per concept:", {c: int(idx_df[c].sum()) for c in CONCEPTS})
+    use = task2_split(args, idx_df) if args.holdout > 0 else np.ones(len(idx_df), bool)
+    if args.holdout > 0:
+        print(f"Held-out split: {int(use.sum())} images for CAV training, {int((~use).sum())} kept for grounding")
+        print("  CAV-training images per concept:", {c: int(idx_df[c].values[use].sum()) for c in CONCEPTS})
 
     if args.pooling == "global":
         acts = pooled_task2_acts(model, tap, idx_df, args, device)
         print(f"Training CAVs at {args.layer} ({acts.shape[1]}-d, whole-image pooling)...")
-        cavs, cav_df = train_all_cavs(acts, idx_df, args, rng)
+        cavs, cav_df = train_all_cavs(acts, idx_df, args, rng, use)
     else:
         maps = task2_maps(model, tap, idx_df, args, device)
         H, W, C = maps.shape[1:]
         attr, les = mask_coverage(args, idx_df, H, W)
         print(f"Training CAVs at {args.layer} ({C}-d, single {H}x{W} cells)...")
-        cavs, cav_df = train_cell_cavs(maps, attr, les, idx_df, args, rng)
+        cavs, cav_df = train_cell_cavs(maps, attr, les, idx_df, args, rng,
+                                       matched=args.pooling == "cell_matched", use=use)
     cav_df["valid"] = (cav_df["cav_acc"] >= args.min_cav_acc) | (cav_df["concept"] == "random")
     np.savez(os.path.join(run_dir, "cavs.npz"), cavs=cavs, concept=cav_df["concept"].values,
              cav_acc=cav_df["cav_acc"].values)
@@ -481,6 +553,9 @@ def main():
 
     print("\nCAV held-out accuracy (mean over runs):")
     print(cav_df.groupby("concept")["cav_acc"].agg(["mean", "min"]).round(3).to_string())
+    if "pos_lesion_cov" in cav_df:
+        print("\nMean lesion coverage of CAV examples (positives vs. negatives):")
+        print(cav_df.groupby("concept")[["pos_lesion_cov", "neg_lesion_cov"]].mean().round(2).to_string())
     print("\nTCAV, all held-out images (* = significant after Bonferroni):")
     a = summ[summ["subset"] == "all"].copy()
     a["cell"] = a["tcav_mean"].round(2).astype(str) + np.where(a["significant"], "*", "")

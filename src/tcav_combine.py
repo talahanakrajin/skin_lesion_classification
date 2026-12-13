@@ -31,7 +31,8 @@ def get_args():
     p.add_argument("--out_dir", default="../outputs/tcav")
     p.add_argument("--prefix", default="regnet_y_3_2gf_ham10000")
     p.add_argument("--layer", default="trunk_output.block3")
-    p.add_argument("--pooling", default="cell")
+    p.add_argument("--pooling", default="cell_matched_heldout",
+                   help="run tag of the tcav.py folders, e.g. cell_matched_heldout or cell_matched")
     p.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     p.add_argument("--min_valid_cavs", type=int, default=10)
     p.add_argument("--min_consistent", type=int, default=4,
